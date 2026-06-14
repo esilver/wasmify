@@ -67,6 +67,7 @@ const unifiedImportAnchorsWasm2go = `var (
 // the wasm2go base.EnvImports interface, so they cannot be a const).
 const moduleBodyWasm2go = `import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"__WASM2GO_IMPORT__"
@@ -91,11 +92,45 @@ const moduleBodyWasm2go = `import (
 // enters, balances its own state changes, and exits before the
 // outer call resumes, so the outer call never observes a mid-flight
 // inner call.
+//
+// GC finalizers are the one exception to "just take m.mu"
+// (googlesqlite#16): the runtime-finalizer goroutine must never
+// block behind a long analysis, and a free must never execute while
+// another activation is suspended in handleCallback's release
+// window. free() therefore only appends to pendingFrees (guarded by
+// freeMu, never blocking on mu). The next TOP-LEVEL invoke (depth 1,
+// i.e. no activation suspended anywhere) drains the queue under mu
+// before running its own call.
+//
+// Wasm pointers are unsigned. Linear memory may legitimately grow
+// past 2 GiB (MaxMem is 4 GiB), at which point WasmAlloc returns
+// int32 values that are negative when misread as signed, so every
+// slice of linear memory in this file converts through uint32 first.
+// This was the actual googlesqlite#16 crash: invoke's Memory[reqPtr:]
+// slice with a negative reqPtr on the first request buffer allocated
+// above the 2 GiB line.
 type Module struct {
 	// mu serialises every entry into the transpiled module (invoke +
 	// nested re-entry from inside a callback handler).
 	mu sync.Mutex
 	g  *base.Module
+	// depth counts nested invoke activations; guarded by mu. It stays
+	// raised across handleCallback's release window, so a pending-free
+	// drain can only happen when no activation is suspended anywhere
+	// on any goroutine.
+	depth int
+	// lastGCNudgeMem is the linear-memory size (bytes) at the last
+	// forced collection, guarded by mu. m.Memory's backing array
+	// counts as live Go heap, so GOGC's doubling target lets
+	// un-finalized wasm-side garbage ratchet the heap upward each
+	// cycle. invoke forces a GC every gcNudgeBytes of growth so
+	// churn-heavy workloads stay far from the 4 GiB wall.
+	lastGCNudgeMem int
+	// freeMu guards pendingFrees and nothing else. It is never held
+	// while entering the module or taking mu, so finalizers cannot
+	// deadlock or stall behind module calls.
+	freeMu       sync.Mutex
+	pendingFrees []pendingFree
 	// cbMu guards callbacks and nextCBID. RWMutex because lookup in
 	// handleCallback is hot (every host-import dispatch) while
 	// Register/Unregister are rare (typically once per lifetime of a
@@ -158,7 +193,7 @@ func (m *Module) handleCallback(callbackID, methodID, reqPtr, reqLen int32) int6
 	var req []byte
 	if reqLen > 0 {
 		buf := make([]byte, reqLen)
-		copy(buf, mem[reqPtr:reqPtr+reqLen])
+		copy(buf, mem[uint32(reqPtr):uint32(reqPtr)+uint32(reqLen)])
 		req = buf
 	}
 	// Release m.mu around the user handler so that nested calls
@@ -180,7 +215,7 @@ func (m *Module) handleCallback(callbackID, methodID, reqPtr, reqLen int32) int6
 		return 0
 	}
 	ptr := wasm2go.WasmAlloc(m.g, int32(len(resp)))
-	copy(wasm2go.Memory(m.g)[ptr:], resp)
+	copy(wasm2go.Memory(m.g)[uint32(ptr):], resp)
 	return int64(ptr)<<32 | int64(len(resp))
 }
 
@@ -220,6 +255,63 @@ func initModule() (retErr error) {
 	return nil
 }
 
+// pendingFree is a deferred wasm-side destructor call queued by a GC
+// finalizer. req is the already-serialized request (the handle), and
+// call is the per-export wasm2go.Inv_<svc>_<mt> entry point of the
+// free method.
+type pendingFree struct {
+	serviceID int32
+	methodID  int32
+	req       []byte
+	call      func(*base.Module, int32, int32) (int64, error)
+}
+
+// enqueueFree records a wasm-side free to be executed by the next
+// top-level invoke. Called from runtime-finalizer context: it must
+// not take m.mu (a finalizer blocking behind a long analysis stalls
+// every finalizer in the process) and must not enter the transpiled
+// module (another activation may be suspended in handleCallback's
+// release window, so entering would interleave with its frames).
+func (m *Module) enqueueFree(serviceID, methodID int32, req []byte, call func(*base.Module, int32, int32) (int64, error)) {
+	m.freeMu.Lock()
+	m.pendingFrees = append(m.pendingFrees, pendingFree{serviceID, methodID, req, call})
+	m.freeMu.Unlock()
+}
+
+// drainPendingFrees executes queued frees. Caller holds m.mu at depth
+// 1 (top level): no other activation exists anywhere, so each free
+// enters a fully-quiesced module. Loops because the runtime-finalizer
+// goroutine may append more frees concurrently between swaps.
+func (m *Module) drainPendingFrees() {
+	for {
+		m.freeMu.Lock()
+		frees := m.pendingFrees
+		m.pendingFrees = nil
+		m.freeMu.Unlock()
+		if len(frees) == 0 {
+			return
+		}
+		for _, f := range frees {
+			// Free errors were always ignored on the finalizer
+			// path. A trapped destructor must not poison the live
+			// call that happened to drain it.
+			_, _ = m.invokeLocked(f.serviceID, f.methodID, f.req, f.call)
+		}
+	}
+}
+
+// gcNudgeBytes is how much linear-memory growth invoke tolerates
+// before forcing a collection (see Module.lastGCNudgeMem).
+const gcNudgeBytes = 256 << 20
+
+func (m *Module) maybeNudgeGC() {
+	size := len(wasm2go.Memory(m.g))
+	if size-m.lastGCNudgeMem >= gcNudgeBytes {
+		m.lastGCNudgeMem = size
+		runtime.GC()
+	}
+}
+
 // invoke serializes req into wasm memory, runs the per-export caller
 // (wasm2go.Inv_<svc>_<mt>), and unpacks the (ptr<<32 | len) response.
 // call is the trap-safe per-export entry point: it snapshots and
@@ -228,6 +320,17 @@ func initModule() (retErr error) {
 func (m *Module) invoke(serviceID, methodID int32, req []byte, call func(*base.Module, int32, int32) (int64, error)) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.depth++
+	defer func() { m.depth-- }()
+	if m.depth == 1 {
+		m.maybeNudgeGC()
+		m.drainPendingFrees()
+	}
+	return m.invokeLocked(serviceID, methodID, req, call)
+}
+
+// invokeLocked is invoke's body. Caller holds m.mu.
+func (m *Module) invokeLocked(serviceID, methodID int32, req []byte, call func(*base.Module, int32, int32) (int64, error)) ([]byte, error) {
 	var reqPtr, reqLen int32
 	if len(req) > 0 {
 		reqPtr = wasm2go.WasmAlloc(m.g, int32(len(req)))
@@ -240,7 +343,7 @@ func (m *Module) invoke(serviceID, methodID int32, req []byte, call func(*base.M
 		if reqPtr != 0 {
 			defer wasm2go.WasmFree(m.g, reqPtr)
 		}
-		copy(wasm2go.Memory(m.g)[reqPtr:], req)
+		copy(wasm2go.Memory(m.g)[uint32(reqPtr):], req)
 	}
 	packed, err := call(m.g, reqPtr, reqLen)
 	if err != nil {
@@ -265,7 +368,7 @@ func (m *Module) resolveTypeName(ptr uint64) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	reqPtr := wasm2go.WasmAlloc(m.g, int32(len(buf)))
-	copy(wasm2go.Memory(m.g)[reqPtr:], buf)
+	copy(wasm2go.Memory(m.g)[uint32(reqPtr):], buf)
 	packed := wasm2go.WasmifyGetTypeName(m.g, reqPtr, int32(len(buf)))
 	respPtr := uint32(packed >> 32)
 	respLen := uint32(packed & 0xFFFFFFFF)

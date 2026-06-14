@@ -3215,7 +3215,16 @@ func writeFree(b *strings.Builder, svc svcInfo, m svcMethodInfo, handleName stri
 	fmt.Fprintf(b, "func (h *%s) free() {\n", structName)
 	b.WriteString("\tif h.ptr != 0 {\n")
 	b.WriteString("\t\tbuf := pbAppendHandle(nil, 1, h.ptr)\n")
-	fmt.Fprintf(b, "\t\tmodule().invoke(%d, %d, buf%s)\n", svc.serviceID, m.methodID, invokeArgs(svc.serviceID, m.methodID))
+	// In wasm2go mode a finalizer-driven free must not enter the
+	// module synchronously (it may run while linear memory is past
+	// 2 GiB, or while a callback activation is suspended), so it
+	// enqueues onto pendingFrees for the next top-level invoke to
+	// drain. The wazero runtime has no such hazard and frees inline.
+	freeCall := "invoke"
+	if cfg.wasm2goRuntime() {
+		freeCall = "enqueueFree"
+	}
+	fmt.Fprintf(b, "\t\tmodule().%s(%d, %d, buf%s)\n", freeCall, svc.serviceID, m.methodID, invokeArgs(svc.serviceID, m.methodID))
 	b.WriteString("\t\th.ptr = 0\n")
 	b.WriteString("\t}\n")
 	b.WriteString("}\n\n")
